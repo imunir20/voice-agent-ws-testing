@@ -2,18 +2,25 @@ import logging
 
 from dotenv import load_dotenv
 from livekit import rtc
+from livekit import rtc
 from livekit.agents import (
     Agent,
     AgentServer,
     AgentSession,
+    ConversationItemAddedEvent,
     JobContext,
     JobProcess,
+    ModelSettings,
     RunContext,
+    SpeechCreatedEvent,
+    UserInputTranscribedEvent,
     cli,
     function_tool,
     inference,
     room_io,
+    stt,
 )
+from typing import AsyncIterable, Optional
 from livekit.plugins import noise_cancellation, silero
 from livekit.plugins.turn_detector.multilingual import MultilingualModel
 
@@ -328,6 +335,36 @@ Your goal is to make every interaction positive, helpful, and efficient while en
         logger.info(f"Appointment canceled: {confirmation}")
         return confirmation
 
+    async def stt_node(
+        self, audio: AsyncIterable[rtc.AudioFrame], model_settings: ModelSettings
+    ) -> Optional[AsyncIterable[stt.SpeechEvent]]:
+        """Override STT node to add logging for audio frame processing."""
+        frame_count = 0
+        
+        async def logged_audio():
+            nonlocal frame_count
+            async for frame in audio:
+                frame_count += 1
+                # Log periodically to avoid spam
+                if frame_count % 100 == 0:
+                    logger.info(
+                        f"[STT_NODE] Processing audio frame #{frame_count}: "
+                        f"sample_rate={frame.sample_rate}Hz, "
+                        f"samples_per_channel={frame.samples_per_channel}, "
+                        f"num_channels={frame.num_channels}, "
+                        f"data_size={len(frame.data)} bytes"
+                    )
+                yield frame
+        
+        # Use default STT processing but with logged audio
+        async for event in Agent.default.stt_node(self, logged_audio(), model_settings):
+            if frame_count > 0:
+                logger.debug(
+                    f"[STT_NODE] STT event received: type={type(event).__name__}, "
+                    f"total_frames_processed={frame_count}"
+                )
+            yield event
+
 
 server = AgentServer()
 
@@ -387,7 +424,94 @@ async def my_agent(ctx: JobContext):
     # # Start the avatar and wait for it to join
     # await avatar.start(session, room=ctx.room)
 
+    # Listen for STT transcription events
+    @session.on("user_input_transcribed")
+    def on_user_input_transcribed(event: UserInputTranscribedEvent):
+        status = "FINAL" if event.is_final else "INTERIM"
+        logger.info(
+            f"[STT] {status} transcription received - User said: '{event.transcript}' "
+            f"(language: {event.language}"
+            + (f", speaker_id: {event.speaker_id}" if event.speaker_id else "")
+            + ")"
+        )
+        print(f"[STT {status}] User: {event.transcript}")
+
+    # Listen for conversation items (LLM responses)
+    @session.on("conversation_item_added")
+    def on_conversation_item_added(event: ConversationItemAddedEvent):
+        role = event.item.role
+        text_content = event.item.text_content or ""
+        interrupted = event.item.interrupted
+        
+        if role == "user":
+            logger.info(
+                f"[CONV] User message added to conversation: '{text_content[:100]}...' "
+                f"(interrupted: {interrupted})"
+            )
+        elif role == "assistant":
+            logger.info(
+                f"[LLM] Agent response added to conversation: '{text_content[:100]}...' "
+                f"(interrupted: {interrupted}, length: {len(text_content)} chars)"
+            )
+            print(f"[LLM] Agent response: {text_content[:200]}...")
+
+    # Listen for speech creation (TTS generation)
+    @session.on("speech_created")
+    def on_speech_created(event: SpeechCreatedEvent):
+        logger.info(
+            f"[TTS] Speech created - source: {event.source}, "
+            f"user_initiated: {event.user_initiated}, "
+            f"speech_handle: {event.speech_handle}"
+        )
+        print(f"[TTS] Speech created from {event.source}")
+
+    # Listen for agent state changes
+    @session.on("agent_state_changed")
+    def on_agent_state_changed(event):
+        logger.info(
+            f"[AGENT_STATE] Changed from {event.old_state} to {event.new_state}"
+        )
+        print(f"[AGENT_STATE] {event.old_state} -> {event.new_state}")
+
+    # Listen for user state changes
+    @session.on("user_state_changed")
+    def on_user_state_changed(event):
+        logger.info(
+            f"[USER_STATE] Changed from {event.old_state} to {event.new_state}"
+        )
+        print(f"[USER_STATE] {event.old_state} -> {event.new_state}")
+
+    # Log room connection details
+    logger.info(f"[ROOM] Starting agent session in room: {ctx.room.name}")
+    logger.info(f"[ROOM] Room SID: {ctx.room.sid}")
+    
+    # Set up room event handlers to track audio reception
+    @ctx.room.on("track_subscribed")
+    def on_track_subscribed(
+        track: rtc.Track,
+        publication: rtc.RemoteTrackPublication,
+        participant: rtc.RemoteParticipant,
+    ):
+        logger.info(
+            f"[ROOM] Track subscribed - kind: {track.kind}, "
+            f"participant: {participant.identity} ({participant.name}), "
+            f"track_sid: {track.sid}"
+        )
+        if track.kind == rtc.TrackKind.KIND_AUDIO:
+            logger.info(f"[ROOM] Audio track subscribed - will receive audio from participant")
+
+    @ctx.room.on("track_published")
+    def on_track_published(
+        publication: rtc.RemoteTrackPublication,
+        participant: rtc.RemoteParticipant,
+    ):
+        logger.info(
+            f"[ROOM] Track published - kind: {publication.kind}, "
+            f"participant: {participant.identity} ({participant.name})"
+        )
+
     # Start the session, which initializes the voice pipeline and warms up the models
+    logger.info("[SESSION] Starting AgentSession with STT-LLM-TTS pipeline")
     await session.start(
         agent=Assistant(),
         room=ctx.room,
@@ -399,9 +523,12 @@ async def my_agent(ctx: JobContext):
             ),
         ),
     )
+    logger.info("[SESSION] AgentSession started successfully")
 
     # Join the room and connect to the user
+    logger.info("[ROOM] Connecting agent to room")
     await ctx.connect()
+    logger.info("[ROOM] Agent connected to room")
 
 
 if __name__ == "__main__":

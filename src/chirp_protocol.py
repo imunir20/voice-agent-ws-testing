@@ -16,7 +16,7 @@ class ChirpMessageType(str, Enum):
     """CHIRP message types."""
 
     TEXT = "text"
-    AUDIO = "audio"
+    AUDIO = "live_audio"
     STATUS = "status"
     CONTROL = "control"
 

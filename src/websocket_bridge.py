@@ -7,6 +7,7 @@ This module implements a WebSocket server that:
 """
 
 import asyncio
+import base64
 import logging
 import os
 from typing import Optional
@@ -167,8 +168,41 @@ class WebSocketBridge:
         try:
             async for message in websocket:
                 try:
+                    # Log raw packet details
+                    if isinstance(message, str):
+                        packet_size = len(message.encode('utf-8'))
+                        packet_type = "text"
+                    elif isinstance(message, bytes):
+                        packet_size = len(message)
+                        packet_type = "binary"
+                    else:
+                        packet_size = len(str(message))
+                        packet_type = "unknown"
+                    
+                    logger.info(
+                        f"Received packet from Bluejay: "
+                        f"size={packet_size} bytes, "
+                        f"type={packet_type}, "
+                        f"raw_length={len(message) if isinstance(message, (str, bytes)) else 'N/A'}"
+                    )
+                    
                     # Parse CHIRP message
                     chirp_message = ChirpMessage.from_json(message)
+                    
+                    # Calculate payload size
+                    payload_size = len(chirp_message.payload.encode('utf-8')) if isinstance(chirp_message.payload, str) else len(chirp_message.payload)
+                    
+                    # Log parsed message details
+                    logger.info(
+                        f"Parsed CHIRP message from Bluejay: "
+                        f"id={chirp_message.id}, "
+                        f"type={chirp_message.type.value}, "
+                        f"sender={chirp_message.sender}, "
+                        f"timestamp={chirp_message.timestamp}, "
+                        f"payload_size={payload_size} bytes, "
+                        f"metadata={chirp_message.metadata}"
+                    )
+                    
                     logger.debug(
                         f"Received {chirp_message.type} message from Bluejay: "
                         f"{chirp_message.id}"
@@ -181,9 +215,26 @@ class WebSocketBridge:
                         logger.debug(f"Forwarded text to LiveKit: {chirp_message.payload}")
 
                     elif chirp_message.type == ChirpMessageType.AUDIO:
+                        # Log audio-specific details
+                        try:
+                            decoded_audio_size = len(base64.b64decode(chirp_message.payload))
+                            audio_metadata = chirp_message.metadata or {}
+                            sample_rate = audio_metadata.get('sample_rate') or audio_metadata.get('sampleRateHz', 'unknown')
+                            logger.info(
+                                f"[AUDIO_RX] Audio message from Bluejay: "
+                                f"encoded_payload_size={payload_size} bytes, "
+                                f"decoded_audio_size={decoded_audio_size} bytes, "
+                                f"sample_rate={sample_rate} Hz, "
+                                f"channels={audio_metadata.get('channels', 'unknown')}, "
+                                f"format={audio_metadata.get('format', 'unknown')}, "
+                                f"duration={audio_metadata.get('duration', 'unknown')}s"
+                            )
+                        except Exception as e:
+                            logger.warning(f"Could not decode audio payload for size calculation: {e}")
+                        
                         # Forward audio to LiveKit room
                         await livekit_bridge.publish_audio_from_chirp(chirp_message)
-                        logger.debug("Forwarded audio to LiveKit")
+                        logger.debug("[AUDIO_RX] Forwarded audio to LiveKit")
 
                     elif chirp_message.type == ChirpMessageType.STATUS:
                         # Handle status messages
@@ -240,12 +291,24 @@ class WebSocketBridge:
             livekit_bridge: LiveKit bridge instance
         """
         try:
+            message_count = 0
             async for message in livekit_bridge.get_outbound_messages():
                 try:
                     await websocket.send(message.to_json())
-                    logger.debug(
-                        f"Sent {message.type} message to Bluejay: {message.id}"
-                    )
+                    message_count += 1
+                    
+                    # Log audio messages being sent back to Bluejay
+                    if message.type == ChirpMessageType.AUDIO:
+                        payload_size = len(message.payload.encode('utf-8')) if isinstance(message.payload, str) else len(message.payload)
+                        logger.info(
+                            f"[AUDIO_TX] Sent audio message #{message_count} to Bluejay: "
+                            f"id={message.id}, payload_size={payload_size} bytes, "
+                            f"sample_rate={message.metadata.get('sampleRateHz', 'unknown') if message.metadata else 'unknown'}Hz"
+                        )
+                    else:
+                        logger.debug(
+                            f"Sent {message.type} message to Bluejay: {message.id}"
+                        )
                 except Exception as e:
                     logger.error(f"Error sending message to Bluejay: {e}", exc_info=True)
                     break

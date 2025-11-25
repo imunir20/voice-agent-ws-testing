@@ -8,6 +8,7 @@ from typing import AsyncIterator, Optional
 
 import numpy as np
 from livekit import api, rtc
+from scipy import signal
 
 from chirp_protocol import ChirpMessage, create_audio_message, create_text_message
 
@@ -49,10 +50,16 @@ class LiveKitBridge:
         self.audio_source: Optional[rtc.AudioSource] = None
         self.audio_track: Optional[rtc.LocalAudioTrack] = None
 
-        # Audio parameters (Bluejay uses 16kHz mono PCM)
-        self.sample_rate = 16000
+        # Audio parameters
+        # Bluejay sends/receives at 16kHz mono PCM
+        self.bluejay_sample_rate = 16000
+        # LiveKit expects 48kHz
+        self.livekit_sample_rate = 48000
         self.num_channels = 1
-        self.samples_per_channel = 480  # 30ms frames at 16kHz
+        # Frame size for Bluejay (30ms frames at 16kHz)
+        self.bluejay_samples_per_channel = 480
+        # Frame size for LiveKit (30ms frames at 48kHz)
+        self.livekit_samples_per_channel = 1440
 
         # Message queues for outbound messages
         self._outbound_queue: asyncio.Queue[ChirpMessage] = asyncio.Queue()
@@ -88,6 +95,7 @@ class LiveKitBridge:
 
         # Set up event handlers
         self.room.on("participant_connected")(self._on_participant_connected)
+        self.room.on("track_published")(self._on_track_published)
         self.room.on("track_subscribed")(self._on_track_subscribed)
         self.room.on("track_unsubscribed")(self._on_track_unsubscribed)
         self.room.on("data_received")(self._on_data_received)
@@ -95,8 +103,8 @@ class LiveKitBridge:
         await self.room.connect(self.livekit_url, token)
         logger.info(f"Connected to room {self.room_name}")
 
-        # Create audio source and track for publishing
-        self.audio_source = rtc.AudioSource(self.sample_rate, self.num_channels)
+        # Create audio source and track for publishing at LiveKit's sample rate
+        self.audio_source = rtc.AudioSource(self.livekit_sample_rate, self.num_channels)
         self.audio_track = rtc.LocalAudioTrack.create_audio_track(
             "bluejay-audio", self.audio_source
         )
@@ -132,6 +140,36 @@ class LiveKitBridge:
         self.audio_track = None
         logger.info("Disconnected from LiveKit room")
 
+    def _resample_audio(
+        self, audio_data: np.ndarray, from_rate: int, to_rate: int
+    ) -> np.ndarray:
+        """Resample audio data from one sample rate to another.
+
+        Args:
+            audio_data: Input audio samples as int16 array
+            from_rate: Source sample rate
+            to_rate: Target sample rate
+
+        Returns:
+            Resampled audio data as int16 array
+        """
+        if from_rate == to_rate:
+            return audio_data
+
+        # Convert to float32 for resampling
+        audio_float = audio_data.astype(np.float32) / 32768.0
+
+        # Calculate number of output samples
+        num_output_samples = int(len(audio_float) * to_rate / from_rate)
+
+        # Resample using scipy
+        resampled_float = signal.resample(audio_float, num_output_samples)
+
+        # Convert back to int16
+        resampled_int16 = (resampled_float * 32768.0).astype(np.int16)
+
+        return resampled_int16
+
     async def publish_audio_from_chirp(self, chirp_message: ChirpMessage) -> None:
         """Publish audio from a CHIRP audio message to the LiveKit room.
 
@@ -139,45 +177,78 @@ class LiveKitBridge:
             chirp_message: CHIRP audio message with base64-encoded PCM data
         """
         if not self._connected or not self.audio_source:
-            logger.warning("Cannot publish audio: not connected to LiveKit room")
+            logger.warning("[AUDIO_PUBLISH] Cannot publish audio: not connected to LiveKit room")
             return
 
         try:
             # Decode base64 audio
             audio_bytes = base64.b64decode(chirp_message.payload)
+            logger.debug(
+                f"[AUDIO_PUBLISH] Received audio chunk: {len(audio_bytes)} bytes "
+                f"(message_id: {chirp_message.id})"
+            )
+
+            # Get sample rate from metadata (Bluejay may send at different rates)
+            metadata = chirp_message.metadata or {}
+            source_sample_rate = metadata.get('sample_rate') or metadata.get('sampleRateHz') or self.bluejay_sample_rate
+            
+            logger.info(
+                f"[AUDIO_PUBLISH] Audio metadata - sample_rate: {source_sample_rate}Hz, "
+                f"channels: {metadata.get('channels', 'unknown')}, "
+                f"format: {metadata.get('format', 'unknown')}"
+            )
 
             # Convert to numpy array (16-bit PCM)
-            audio_data = np.frombuffer(audio_bytes, dtype=np.int16)
+            audio_data_source = np.frombuffer(audio_bytes, dtype=np.int16)
+            logger.debug(
+                f"[AUDIO_PUBLISH] Decoded to {len(audio_data_source)} samples at {source_sample_rate}Hz"
+            )
+
+            # Resample to LiveKit's expected rate (48kHz) if needed
+            if source_sample_rate != self.livekit_sample_rate:
+                audio_data_48k = self._resample_audio(
+                    audio_data_source, source_sample_rate, self.livekit_sample_rate
+                )
+                logger.debug(
+                    f"[AUDIO_PUBLISH] Resampled from {source_sample_rate}Hz to {self.livekit_sample_rate}Hz"
+                )
+            else:
+                audio_data_48k = audio_data_source
 
             # Create AudioFrame and publish
             # Split into frames if necessary
-            num_samples = len(audio_data)
-            for i in range(0, num_samples, self.samples_per_channel):
-                frame_data = audio_data[i : i + self.samples_per_channel]
+            num_samples = len(audio_data_48k)
+            frames_published = 0
+            for i in range(0, num_samples, self.livekit_samples_per_channel):
+                frame_data = audio_data_48k[i : i + self.livekit_samples_per_channel]
                 if len(frame_data) == 0:
                     break
 
                 # Pad last frame if needed
-                if len(frame_data) < self.samples_per_channel:
+                if len(frame_data) < self.livekit_samples_per_channel:
                     frame_data = np.pad(
                         frame_data,
-                        (0, self.samples_per_channel - len(frame_data)),
+                        (0, self.livekit_samples_per_channel - len(frame_data)),
                         mode="constant",
                     )
 
                 audio_frame = rtc.AudioFrame(
                     data=frame_data.tobytes(),
-                    sample_rate=self.sample_rate,
+                    sample_rate=self.livekit_sample_rate,
                     num_channels=self.num_channels,
                     samples_per_channel=len(frame_data),
                 )
 
                 await self.audio_source.capture_frame(audio_frame)
+                frames_published += 1
 
-            logger.debug(f"Published {num_samples} audio samples to room")
+            logger.info(
+                f"[AUDIO_PUBLISH] Published {frames_published} audio frames to room: "
+                f"{len(audio_data_source)} samples ({source_sample_rate}Hz) -> {num_samples} samples (48kHz)"
+            )
 
         except Exception as e:
-            logger.error(f"Error publishing audio to room: {e}", exc_info=True)
+            logger.error(f"[AUDIO_PUBLISH] Error publishing audio to room: {e}", exc_info=True)
 
     async def publish_text(self, text: str) -> None:
         """Publish text data to the LiveKit room.
@@ -220,6 +291,35 @@ class LiveKitBridge:
         logger.info(
             f"Participant connected: {participant.identity} ({participant.name})"
         )
+        
+        # Subscribe to any already-published audio tracks
+        for publication in participant.track_publications.values():
+            if publication.kind == rtc.TrackKind.KIND_AUDIO and not publication.subscribed:
+                logger.info(
+                    f"Subscribing to existing audio track {publication.sid} "
+                    f"from {participant.identity}"
+                )
+                publication.set_subscribed(True)
+
+    def _on_track_published(
+        self,
+        publication: rtc.RemoteTrackPublication,
+        participant: rtc.RemoteParticipant,
+    ) -> None:
+        """Handle track published event - subscribe to audio tracks."""
+        logger.info(
+            f"Track published: {publication.kind} from {participant.identity} "
+            f"(sid: {publication.sid})"
+        )
+        
+        # Automatically subscribe to audio tracks from the agent
+        if publication.kind == rtc.TrackKind.KIND_AUDIO:
+            logger.info(
+                f"Auto-subscribing to audio track {publication.sid} "
+                f"from {participant.identity}"
+            )
+            # Use the publication's set_subscribed method
+            publication.set_subscribed(True)
 
     def _on_track_subscribed(
         self,
@@ -269,50 +369,83 @@ class LiveKitBridge:
         """Consume audio from an agent track and convert to CHIRP messages.
 
         Args:
-            track: Audio track to consume
+            track: Audio track to consume (48kHz from LiveKit)
         """
-        logger.info(f"Starting to consume audio track: {track.sid}")
+        logger.info(f"[AUDIO_CONSUME] Starting to consume audio track: {track.sid}")
 
         try:
             audio_stream = rtc.AudioStream(track)
+            frame_count = 0
 
             async for event in audio_stream:
                 if not self._connected:
                     break
 
                 audio_frame = event.frame
+                frame_count += 1
 
-                # Convert AudioFrame to base64-encoded PCM
-                audio_data = np.frombuffer(audio_frame.data, dtype=np.int16)
-
-                # Resample if necessary
-                if audio_frame.sample_rate != self.sample_rate:
-                    logger.warning(
-                        f"Audio resampling needed: {audio_frame.sample_rate} -> {self.sample_rate}"
+                # Log periodically (every 100 frames to avoid spam)
+                if frame_count % 100 == 0:
+                    logger.info(
+                        f"[AUDIO_CONSUME] Consumed {frame_count} audio frames from agent "
+                        f"(track: {track.sid}, sample_rate: {audio_frame.sample_rate}Hz)"
                     )
-                    # For now, just use the data as-is
-                    # In production, you'd want proper resampling
+
+                # Convert AudioFrame to numpy array (16-bit PCM)
+                audio_data_source = np.frombuffer(audio_frame.data, dtype=np.int16)
+
+                # Resample to Bluejay's expected rate (16kHz)
+                # Agent TTS might output at 24kHz (default) or 48kHz
+                if audio_frame.sample_rate != self.bluejay_sample_rate:
+                    logger.debug(
+                        f"[AUDIO_CONSUME] Resampling from {audio_frame.sample_rate}Hz "
+                        f"to {self.bluejay_sample_rate}Hz"
+                    )
+                    audio_data_16k = self._resample_audio(
+                        audio_data_source,
+                        audio_frame.sample_rate,
+                        self.bluejay_sample_rate,
+                    )
+                    output_sample_rate = self.bluejay_sample_rate
+                else:
+                    audio_data_16k = audio_data_source
+                    output_sample_rate = self.bluejay_sample_rate
 
                 # Encode to base64
-                base64_audio = base64.b64encode(audio_data.tobytes()).decode("utf-8")
+                base64_audio = base64.b64encode(audio_data_16k.tobytes()).decode("utf-8")
 
-                # Create CHIRP audio message
+                # Create CHIRP audio message with Bluejay's sample rate
                 message = create_audio_message(
                     base64_audio=base64_audio,
-                    sender="agent",
-                    sample_rate=audio_frame.sample_rate,
+                    sender="client",
+                    sample_rate=output_sample_rate,
                     channels=audio_frame.num_channels,
                 )
 
                 # Queue for transmission
                 await self._outbound_queue.put(message)
 
-                logger.debug(
-                    f"Queued audio frame: {len(audio_data)} samples at {audio_frame.sample_rate}Hz"
-                )
+                # Log periodically when queuing (every 50 frames)
+                if frame_count % 50 == 0:
+                    logger.info(
+                        f"[AUDIO_CONSUME] Queued audio frame #{frame_count} for Bluejay: "
+                        f"{len(audio_data_source)} samples ({audio_frame.sample_rate}Hz) -> "
+                        f"{len(audio_data_16k)} samples ({output_sample_rate}Hz)"
+                    )
+                else:
+                    logger.debug(
+                        f"[AUDIO_CONSUME] Queued audio frame #{frame_count}: "
+                        f"{len(audio_data_source)} samples ({audio_frame.sample_rate}Hz) -> "
+                        f"{len(audio_data_16k)} samples ({output_sample_rate}Hz)"
+                    )
+
+            logger.info(
+                f"[AUDIO_CONSUME] Finished consuming audio track: {track.sid} "
+                f"(total frames: {frame_count})"
+            )
 
         except Exception as e:
-            logger.error(f"Error consuming audio track: {e}", exc_info=True)
+            logger.error(f"[AUDIO_CONSUME] Error consuming audio track: {e}", exc_info=True)
         finally:
-            logger.info("Stopped consuming audio track")
+            logger.info(f"[AUDIO_CONSUME] Stopped consuming audio track: {track.sid}")
 
