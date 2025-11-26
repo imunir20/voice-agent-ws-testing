@@ -31,6 +31,7 @@ class LiveKitBridge:
         api_key: str,
         api_secret: str,
         room_name: Optional[str] = None,
+        text_only: bool = False,
     ):
         """Initialize the LiveKit bridge.
 
@@ -39,11 +40,20 @@ class LiveKitBridge:
             api_key: LiveKit API key
             api_secret: LiveKit API secret
             room_name: Optional room name (generated if not provided)
+            text_only: If True, create a text-only room (no audio tracks)
         """
         self.livekit_url = livekit_url
         self.api_key = api_key
         self.api_secret = api_secret
-        self.room_name = room_name or f"bluejay-{os.urandom(8).hex()}"
+        self.text_only = text_only
+        
+        # Generate room name with text-only prefix if needed
+        if room_name:
+            self.room_name = room_name
+        elif text_only:
+            self.room_name = f"bluejay-text-{os.urandom(8).hex()}"
+        else:
+            self.room_name = f"bluejay-{os.urandom(8).hex()}"
 
         # LiveKit components
         self.room: Optional[rtc.Room] = None
@@ -65,6 +75,7 @@ class LiveKitBridge:
         self._outbound_queue: asyncio.Queue[ChirpMessage] = asyncio.Queue()
         self._connected = False
         self._tasks: list[asyncio.Task] = []
+        self._agent_joined_event: Optional[asyncio.Event] = None
 
     async def connect(self, participant_identity: str = "bluejay-bridge") -> None:
         """Connect to LiveKit room as a participant.
@@ -92,29 +103,46 @@ class LiveKitBridge:
 
         # Create and connect room
         self.room = rtc.Room()
+        
+        # Create event to signal when agent joins
+        self._agent_joined_event = asyncio.Event()
 
         # Set up event handlers
         self.room.on("participant_connected")(self._on_participant_connected)
         self.room.on("track_published")(self._on_track_published)
         self.room.on("track_subscribed")(self._on_track_subscribed)
         self.room.on("track_unsubscribed")(self._on_track_unsubscribed)
-        self.room.on("data_received")(self._on_data_received)
+        
+        # Register text stream handler for agent responses (lk.transcription topic)
+        self.room.register_text_stream_handler(
+            "lk.transcription",
+            self._handle_text_stream
+        )
 
         await self.room.connect(self.livekit_url, token)
         logger.info(f"Connected to room {self.room_name}")
+        
+        # Check if agent is already in the room
+        if self.room.remote_participants:
+            logger.info("Agent already in room")
+            self._agent_joined_event.set()
 
-        # Create audio source and track for publishing at LiveKit's sample rate
-        self.audio_source = rtc.AudioSource(self.livekit_sample_rate, self.num_channels)
-        self.audio_track = rtc.LocalAudioTrack.create_audio_track(
-            "bluejay-audio", self.audio_source
-        )
+        # Only create and publish audio tracks if not in text-only mode
+        if not self.text_only:
+            # Create audio source and track for publishing at LiveKit's sample rate
+            self.audio_source = rtc.AudioSource(self.livekit_sample_rate, self.num_channels)
+            self.audio_track = rtc.LocalAudioTrack.create_audio_track(
+                "bluejay-audio", self.audio_source
+            )
 
-        # Publish audio track
-        options = rtc.TrackPublishOptions(
-            source=rtc.TrackSource.SOURCE_MICROPHONE
-        )
-        await self.room.local_participant.publish_track(self.audio_track, options)
-        logger.info("Published audio track to room")
+            # Publish audio track
+            options = rtc.TrackPublishOptions(
+                source=rtc.TrackSource.SOURCE_MICROPHONE
+            )
+            await self.room.local_participant.publish_track(self.audio_track, options)
+            logger.info("Published audio track to room")
+        else:
+            logger.info("Text-only mode: skipping audio track creation")
 
         self._connected = True
 
@@ -138,7 +166,27 @@ class LiveKitBridge:
 
         self.audio_source = None
         self.audio_track = None
+        self._agent_joined_event = None
         logger.info("Disconnected from LiveKit room")
+
+    async def wait_for_agent(self, timeout: float = 10.0) -> bool:
+        """Wait for agent to join the room.
+        
+        Args:
+            timeout: Maximum time to wait in seconds
+            
+        Returns:
+            True if agent joined, False if timeout
+        """
+        if not self._agent_joined_event:
+            return False
+        
+        try:
+            await asyncio.wait_for(self._agent_joined_event.wait(), timeout=timeout)
+            return True
+        except asyncio.TimeoutError:
+            logger.warning(f"Timeout waiting for agent to join after {timeout}s")
+            return False
 
     def _resample_audio(
         self, audio_data: np.ndarray, from_rate: int, to_rate: int
@@ -176,6 +224,10 @@ class LiveKitBridge:
         Args:
             chirp_message: CHIRP audio message with base64-encoded PCM data
         """
+        if self.text_only:
+            logger.warning("[AUDIO_PUBLISH] Cannot publish audio: session is text-only")
+            return
+        
         if not self._connected or not self.audio_source:
             logger.warning("[AUDIO_PUBLISH] Cannot publish audio: not connected to LiveKit room")
             return
@@ -261,10 +313,13 @@ class LiveKitBridge:
             return
 
         try:
-            await self.room.local_participant.publish_data(
-                text.encode("utf-8"), reliable=True
-            )
-            logger.debug(f"Published text to room: {text}")
+            await self.room.local_participant.send_text(text, topic="lk.chat")
+            # await self.room.local_participant.publish_data(
+            #     text.encode("utf-8"),
+            #     reliable=True,
+            #     topic="lk.chat",  # AgentSession listens on lk.chat for text input
+            # )
+            logger.info(f"Published text to room on lk.chat topic: {text}")
         except Exception as e:
             logger.error(f"Error publishing text to room: {e}", exc_info=True)
 
@@ -291,6 +346,11 @@ class LiveKitBridge:
         logger.info(
             f"Participant connected: {participant.identity} ({participant.name})"
         )
+        
+        # Signal that agent has joined (assuming first remote participant is the agent)
+        if self._agent_joined_event and not self._agent_joined_event.is_set():
+            self._agent_joined_event.set()
+            logger.info("Agent joined event signaled")
         
         # Subscribe to any already-published audio tracks
         for publication in participant.track_publications.values():
@@ -332,8 +392,13 @@ class LiveKitBridge:
             f"Track subscribed: {track.kind} from {participant.identity}"
         )
 
-        # If it's an audio track, start consuming it
+        # If it's an audio track, start consuming it (skip in text-only mode)
         if track.kind == rtc.TrackKind.KIND_AUDIO:
+            if self.text_only:
+                logger.warning(
+                    f"[AUDIO_CONSUME] Audio track subscribed in text-only session, ignoring"
+                )
+                return
             task = asyncio.create_task(self._consume_audio_track(track))
             self._tasks.append(task)
 
@@ -348,22 +413,73 @@ class LiveKitBridge:
             f"Track unsubscribed: {track.kind} from {participant.identity}"
         )
 
-    def _on_data_received(
-        self, data: rtc.DataPacket, participant: Optional[rtc.Participant]
-    ) -> None:
-        """Handle data received event (text messages/transcriptions)."""
-        try:
-            text = data.data.decode("utf-8")
-            logger.info(f"Received text from {participant.identity if participant else 'unknown'}: {text}")
+    def _handle_text_stream(self, reader, participant_identity: str) -> None:
+        """Handle incoming text stream from agent.
+        
+        Args:
+            reader: Text stream reader
+            participant_identity: Identity of the participant sending the stream
+        """
 
-            # Create CHIRP text message and queue it
-            message = create_text_message(
-                text=text, sender=participant.identity if participant else "agent"
+        # Create async task to handle the stream
+        task = asyncio.create_task(
+            self._async_handle_text_stream(reader, participant_identity)
+        )
+        self._tasks.append(task)
+        task.add_done_callback(lambda t: self._tasks.remove(t))
+
+    async def _async_handle_text_stream(
+        self, reader, participant_identity: str
+    ) -> None:
+        """Async handler for text stream.
+        
+        Args:
+            reader: Text stream reader
+            participant_identity: Identity of the participant sending the stream
+        """
+        try:
+            info = reader.info
+            
+            # Check if this is a final transcription
+            # is_final = info.attributes.get("lk.transcription_final", "false") == "true"
+            is_final = True  # is_final is always true since text-only mode's interim transcripts are always final
+            is_transcription = info.attributes.get("lk.transcribed_track_id") is not None
+            segment_id = info.attributes.get("lk.segment_id")
+
+            logger.info(f"INFO: {info}")
+            
+            logger.info(
+                f"📥 Text stream received from {participant_identity}\n"
+                f"  Topic: {info.topic}\n"
+                f"  Final: {is_final}\n"
+                f"  Is transcription: {is_transcription}\n"
+                f"  Segment ID: {segment_id}"
             )
-            self._outbound_queue.put_nowait(message)
+            
+            # Read the entire text after the stream completes
+            text = await reader.read_all()
+            
+            # Only forward final messages to avoid duplicates
+            # (interim messages are for live typing updates)
+            if is_final:
+                logger.info(
+                    f"✅ Received final text response ({len(text)} chars): "
+                    f"{text}"
+                )
+                
+                # Create CHIRP text message and queue it
+                message = create_text_message(
+                    text=text, sender=participant_identity
+                )
+                self._outbound_queue.put_nowait(message)
+                logger.info(f"✅ Queued text message for Bluejay")
+            else:
+                logger.info(
+                    f"Received interim text (not forwarding): {text}"
+                )
 
         except Exception as e:
-            logger.error(f"Error handling data packet: {e}", exc_info=True)
+            logger.error(f"Error handling text stream: {e}", exc_info=True)
 
     async def _consume_audio_track(self, track: rtc.AudioTrack) -> None:
         """Consume audio from an agent track and convert to CHIRP messages.

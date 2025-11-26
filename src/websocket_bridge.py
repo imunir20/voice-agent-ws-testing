@@ -100,6 +100,14 @@ class WebSocketBridge:
             # Connect to LiveKit room
             await livekit_bridge.connect(participant_identity=f"bluejay-{os.urandom(4).hex()}")
 
+            # Wait for agent to join before sending session ready
+            logger.info("Waiting for agent to join room...")
+            agent_joined = await livekit_bridge.wait_for_agent(timeout=10.0)
+            if agent_joined:
+                logger.info("Agent joined, sending session ready")
+            else:
+                logger.warning("Agent did not join within timeout, sending session ready anyway")
+
             # Send session ready status
             ready_message = create_status_message(
                 status="ready",

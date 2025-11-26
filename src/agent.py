@@ -1,4 +1,5 @@
 import logging
+import os
 
 from dotenv import load_dotenv
 from livekit import rtc
@@ -27,6 +28,24 @@ from livekit.plugins.turn_detector.multilingual import MultilingualModel
 logger = logging.getLogger("agent")
 
 load_dotenv(".env.local")
+
+
+def is_text_only_session(room_name: str) -> bool:
+    """Detect if session should be text-only based on room name pattern or environment variable.
+    
+    Args:
+        room_name: Name of the LiveKit room
+        
+    Returns:
+        True if session should be text-only, False otherwise
+    """
+    # Check environment variable first (for global text-only mode)
+    if os.environ.get("TEXT_ONLY_MODE", "").lower() == "true":
+        return True
+    
+    # Check room name pattern
+    room_lower = room_name.lower()
+    return "-text-" in room_lower or room_lower.startswith("bluejay-text-")
 
 
 class Assistant(Agent):
@@ -384,27 +403,43 @@ async def my_agent(ctx: JobContext):
         "room": ctx.room.name,
     }
 
-    # Set up a voice AI pipeline using OpenAI, Cartesia, AssemblyAI, and the LiveKit turn detector
-    session = AgentSession(
-        # Speech-to-text (STT) is your agent's ears, turning the user's speech into text that the LLM can understand
-        # See all available models at https://docs.livekit.io/agents/models/stt/
-        stt=inference.STT(model="assemblyai/universal-streaming", language="en"),
-        # A Large Language Model (LLM) is your agent's brain, processing user input and generating a response
-        # See all available models at https://docs.livekit.io/agents/models/llm/
-        llm=inference.LLM(model="openai/gpt-4.1-mini"),
-        # Text-to-speech (TTS) is your agent's voice, turning the LLM's text into speech that the user can hear
-        # See all available models as well as voice selections at https://docs.livekit.io/agents/models/tts/
-        tts=inference.TTS(
-            model="cartesia/sonic-3", voice="9626c31c-bec5-4cca-baa8-f8ba9e84c8bc"
-        ),
-        # VAD and turn detection are used to determine when the user is speaking and when the agent should respond
-        # See more at https://docs.livekit.io/agents/build/turns
-        turn_detection=MultilingualModel(),
-        vad=ctx.proc.userdata["vad"],
-        # allow the LLM to generate a response while waiting for the end of turn
-        # See more at https://docs.livekit.io/agents/build/audio/#preemptive-generation
-        preemptive_generation=True,
-    )
+    # Detect if this is a text-only session
+    text_only = True
+    
+    if text_only:
+        logger.info(f"[SESSION] Text-only mode detected for room: {ctx.room.name}")
+        
+        # Set up a text-only session (LLM only, no STT/TTS)
+        session = AgentSession(
+            # A Large Language Model (LLM) is your agent's brain, processing user input and generating a response
+            # See all available models at https://docs.livekit.io/agents/models/llm/
+            llm=inference.LLM(model="openai/gpt-4.1-mini"),
+            # No STT, TTS, VAD, or turn detection for text-only sessions
+        )
+    else:
+        logger.info(f"[SESSION] Voice mode (STT-LLM-TTS) for room: {ctx.room.name}")
+        
+        # Set up a voice AI pipeline using OpenAI, Cartesia, AssemblyAI, and the LiveKit turn detector
+        session = AgentSession(
+            # Speech-to-text (STT) is your agent's ears, turning the user's speech into text that the LLM can understand
+            # See all available models at https://docs.livekit.io/agents/models/stt/
+            stt=inference.STT(model="assemblyai/universal-streaming", language="en"),
+            # A Large Language Model (LLM) is your agent's brain, processing user input and generating a response
+            # See all available models at https://docs.livekit.io/agents/models/llm/
+            llm=inference.LLM(model="openai/gpt-4.1-mini"),
+            # Text-to-speech (TTS) is your agent's voice, turning the LLM's text into speech that the user can hear
+            # See all available models as well as voice selections at https://docs.livekit.io/agents/models/tts/
+            tts=inference.TTS(
+                model="cartesia/sonic-3", voice="9626c31c-bec5-4cca-baa8-f8ba9e84c8bc"
+            ),
+            # VAD and turn detection are used to determine when the user is speaking and when the agent should respond
+            # See more at https://docs.livekit.io/agents/build/turns
+            turn_detection=MultilingualModel(),
+            vad=ctx.proc.userdata["vad"],
+            # allow the LLM to generate a response while waiting for the end of turn
+            # See more at https://docs.livekit.io/agents/build/audio/#preemptive-generation
+            preemptive_generation=True,
+        )
 
     # To use a realtime model instead of a voice pipeline, use the following session setup instead.
     # (Note: This is for the OpenAI Realtime API. For other providers, see https://docs.livekit.io/agents/models/realtime/))
@@ -424,17 +459,18 @@ async def my_agent(ctx: JobContext):
     # # Start the avatar and wait for it to join
     # await avatar.start(session, room=ctx.room)
 
-    # Listen for STT transcription events
-    @session.on("user_input_transcribed")
-    def on_user_input_transcribed(event: UserInputTranscribedEvent):
-        status = "FINAL" if event.is_final else "INTERIM"
-        logger.info(
-            f"[STT] {status} transcription received - User said: '{event.transcript}' "
-            f"(language: {event.language}"
-            + (f", speaker_id: {event.speaker_id}" if event.speaker_id else "")
-            + ")"
-        )
-        print(f"[STT {status}] User: {event.transcript}")
+    # Listen for STT transcription events (only in voice mode)
+    if not text_only:
+        @session.on("user_input_transcribed")
+        def on_user_input_transcribed(event: UserInputTranscribedEvent):
+            status = "FINAL" if event.is_final else "INTERIM"
+            logger.info(
+                f"[STT] {status} transcription received - User said: '{event.transcript}' "
+                f"(language: {event.language}"
+                + (f", speaker_id: {event.speaker_id}" if event.speaker_id else "")
+                + ")"
+            )
+            print(f"[STT {status}] User: {event.transcript}")
 
     # Listen for conversation items (LLM responses)
     @session.on("conversation_item_added")
@@ -444,26 +480,31 @@ async def my_agent(ctx: JobContext):
         interrupted = event.item.interrupted
         
         if role == "user":
+            mode_label = "[TEXT]" if text_only else "[CONV]"
             logger.info(
-                f"[CONV] User message added to conversation: '{text_content[:100]}...' "
+                f"{mode_label} User message added to conversation: '{text_content[:100]}...' "
                 f"(interrupted: {interrupted})"
             )
+            if text_only:
+                print(f"[TEXT] User: {text_content}")
         elif role == "assistant":
+            mode_label = "[TEXT]" if text_only else "[LLM]"
             logger.info(
-                f"[LLM] Agent response added to conversation: '{text_content[:100]}...' "
+                f"{mode_label} Agent response added to conversation: '{text_content[:100]}...' "
                 f"(interrupted: {interrupted}, length: {len(text_content)} chars)"
             )
-            print(f"[LLM] Agent response: {text_content[:200]}...")
+            print(f"{mode_label} Agent response: {text_content[:200]}...")
 
-    # Listen for speech creation (TTS generation)
-    @session.on("speech_created")
-    def on_speech_created(event: SpeechCreatedEvent):
-        logger.info(
-            f"[TTS] Speech created - source: {event.source}, "
-            f"user_initiated: {event.user_initiated}, "
-            f"speech_handle: {event.speech_handle}"
-        )
-        print(f"[TTS] Speech created from {event.source}")
+    # Listen for speech creation (TTS generation) - only in voice mode
+    if not text_only:
+        @session.on("speech_created")
+        def on_speech_created(event: SpeechCreatedEvent):
+            logger.info(
+                f"[TTS] Speech created - source: {event.source}, "
+                f"user_initiated: {event.user_initiated}, "
+                f"speech_handle: {event.speech_handle}"
+            )
+            print(f"[TTS] Speech created from {event.source}")
 
     # Listen for agent state changes
     @session.on("agent_state_changed")
@@ -510,20 +551,32 @@ async def my_agent(ctx: JobContext):
             f"participant: {participant.identity} ({participant.name})"
         )
 
-    # Start the session, which initializes the voice pipeline and warms up the models
-    logger.info("[SESSION] Starting AgentSession with STT-LLM-TTS pipeline")
-    await session.start(
-        agent=Assistant(),
-        room=ctx.room,
-        room_options=room_io.RoomOptions(
-            audio_input=room_io.AudioInputOptions(
-                noise_cancellation=lambda params: noise_cancellation.BVCTelephony()
-                if params.participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_SIP
-                else noise_cancellation.BVC(),
+    # Start the session with appropriate configuration
+    if text_only:
+        logger.info("[SESSION] Starting AgentSession in text-only mode (LLM only)")
+        await session.start(
+            agent=Assistant(),
+            room=ctx.room,
+            room_options=room_io.RoomOptions(
+                audio_input=False,
+                audio_output=False,
             ),
-        ),
-    )
-    logger.info("[SESSION] AgentSession started successfully")
+        )
+        logger.info("[SESSION] AgentSession started successfully in text-only mode")
+    else:
+        logger.info("[SESSION] Starting AgentSession with STT-LLM-TTS pipeline")
+        await session.start(
+            agent=Assistant(),
+            room=ctx.room,
+            room_options=room_io.RoomOptions(
+                audio_input=room_io.AudioInputOptions(
+                    noise_cancellation=lambda params: noise_cancellation.BVCTelephony()
+                    if params.participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_SIP
+                    else noise_cancellation.BVC(),
+                ),
+            ),
+        )
+        logger.info("[SESSION] AgentSession started successfully")
 
     # Join the room and connect to the user
     logger.info("[ROOM] Connecting agent to room")
